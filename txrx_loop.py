@@ -27,9 +27,13 @@ SRC = os.path.dirname(HERE)
 ELF = os.path.join(os.environ.get("CFW_SNAP") or os.path.join(SRC, "cfw"), "build", "cfw.elf")   # CFW_SNAP: ELF snapshot dir
 OUT = os.path.join(HERE, "out")
 # built-in channel offset from the first built-in channel number (cfw app/channels.c, as cfw/tools/emu_modes.sh)
-MODES = {"dmr": 5, "p25": 7, "p25p2": 9, "dstar": 10, "nxdn": 11, "ysf": 12}
+MODES = {"dmr": 5, "p25": 7, "p25p2": 9, "dstar": 10, "nxdn": 11, "ysf": 12, "m17": 19}
 # simplex channels (tx == rx; cfw direct-mode framing): offsets from the first built-in channel
-SIMPLEX = {"fm": 0, "dmr": 4, "p25": 7, "p25p2": 13, "dstar": 10, "nxdn": 11, "ysf": 12, "nxdn96": 14}
+SIMPLEX = {"fm": 0, "dmr": 4, "p25": 7, "p25p2": 13, "dstar": 10, "nxdn": 11, "ysf": 12, "nxdn96": 14, "m17": 19}
+# Codec 2 (M17) is a pitch-tracking speech model: a pure sine comes back at the right frequency but with ~0-6 dB
+# SINAD (voc/codec2/README.md). For m17 the default check is the tone frequency (700 Hz, +/-10 Hz), SNR not judged,
+# unless --tone / --min-snr / --tone-tol are given.
+MODE_AUDIO = {"m17": {"tone": 700, "min_snr": -99.0, "tone_tol": 10.0}}
 # per-radio identity, written to cfw debug symbols before PTT (g_dbg_my_id uint32, g_dbg_my_call char[9])
 IDENT = {"A": (9990201, "XX0AAA"), "B": (9990202, "XX0BBB")}
 
@@ -59,7 +63,7 @@ def expected_ids(mode, who):
     rid, call = IDENT[who]
     if mode == "fm":
         return []
-    if mode in ("dstar", "ysf"):
+    if mode in ("dstar", "ysf", "m17"):
         return [call]
     if mode in ("nxdn", "nxdn96"):
         return [str(rid & 0xFFFF)]
@@ -304,12 +308,20 @@ def main():
     table = SIMPLEX if a.simplex else MODES
     if a.mode == "all":
         modes = list(table)
+        if a.mic:                      # FM microphone audio is the radio's analog path, not the SCT3288 stand-in: no FM case
+            modes = [m for m in modes if m != "fm"]
     if (a.filters or a.talkaround) and a.mode == "dmr" and "--mode" not in sys.argv:
         modes = []                                         # --filters alone: only the filter cases
     chans = {m: (a.first + o, a.first + o) for m, o in table.items()}
     chans.update(parse_chan(a.chan))
     rows = []
+    import copy
+    base_a = a
     for mode in modes:
+        a = copy.copy(base_a)
+        for k, v in MODE_AUDIO.get(mode, {}).items():
+            if "--" + k.replace("_", "-") not in sys.argv:
+                setattr(a, k, v)
         if mode not in chans:
             rows.append({"case": mode, "error": "no channel for mode (use --chan %s=N)" % mode})
             continue
@@ -323,6 +335,7 @@ def main():
                              iB + a.extra_tx, iA + a.extra_rx, expected_ids(mode, "B")))
         else:
             rows.append(link("%s%s" % (mode, a.tag), a, syms, tone_addr, chA, chB, A, B, True, a.extra_tx, a.extra_rx))
+    a = base_a
     if a.filters:
         fmodes = None if a.mode == "all" or "--mode" not in sys.argv else set(a.mode.split(","))
         for i, (mode, sym, vt, vr, exp) in enumerate(FILTERS):

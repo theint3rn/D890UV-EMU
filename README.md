@@ -462,5 +462,5 @@ files made from your own radio package (see the emulator README). Flashing a rea
 ## License
 
 Copyright (C) 2026 theint3rn. Released under the GNU General Public License v3.0, see `LICENSE`.
-Files that carry their own notice keep it (in the CFW repositories, the IMBE vocoder tables/decoder derived from mbelib are under the ISC
-license, notice in those files).
+Files that carry their own notice keep it. In the CFW repositories: the IMBE vocoder tables/decoder derived from mbelib are under
+the ISC license (notice in those files), and the Codec 2 code in `voc/codec2` is under the GNU LGPL 2.1 (`voc/codec2/COPYING`).
