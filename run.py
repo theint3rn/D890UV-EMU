@@ -21,6 +21,29 @@ ORIG = os.path.join(os.path.dirname(ROOT), "D890UV V1.05 DMR official release 26
 UARTS = ["usart1", "usart2", "usart3", "uart4", "uart5", "lpuart1"]
 
 
+def run_wall(cmd, cwd, limit):
+    """Run Renode with a wall-clock watchdog. subprocess timeouts use CLOCK_MONOTONIC, which stops while the host
+    sleeps, so a run caught by a suspend never timed out (13 h runs). time.time() counts the sleep too.
+    Returns (console, timed_out). On expiry Renode is sent SIGTERM, then SIGKILL after 10 s."""
+    import tempfile
+    with tempfile.TemporaryFile("w+") as f:
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=f, stderr=subprocess.STDOUT, text=True)
+        end, timed_out = time.time() + limit, False
+        while p.poll() is None:
+            if time.time() > end:
+                timed_out = True
+                p.terminate()
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                break
+            time.sleep(1)
+        f.seek(0)
+        return f.read(), timed_out
+
+
 def main():
     ap = argparse.ArgumentParser()
     g = ap.add_mutually_exclusive_group(required=True)
@@ -245,12 +268,9 @@ def main():
         return subprocess.call(cmd)
     cmd += ["-P", "-1"]
     t0 = time.time()
-    try:
-        p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=a.timeout)
-        console = p.stdout + p.stderr
-    except subprocess.TimeoutExpired as e:
-        console = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        console += "\nHOST TIMEOUT after %ds" % a.timeout
+    console, late = run_wall(cmd, HERE, a.timeout)
+    if late:
+        console += "\nHOST TIMEOUT after %ds (wall clock)" % a.timeout
     open(os.path.join(out, "console.txt"), "w").write(console)
     dt = time.time() - t0
     state = open(os.path.join(out, "state.txt")).read() if os.path.exists(os.path.join(out, "state.txt")) else ""

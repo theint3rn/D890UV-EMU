@@ -57,6 +57,26 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // RF gate: the stream reaches ch1 only while rf0 sees a carrier (rf0 Signal <Hz> <dBm> on its tuned frequency);
         // otherwise ch1 gets discriminator noise (no carrier), so a receiver on the wrong frequency hears nothing.
         public bool StreamGate { get; set; }
+        // Weak-signal model (0 = off): with a carrier, Gaussian discriminator noise is added to the stream, sigma =
+        // NoiseHz * 10^(-(dBm - CnrFloorDbm) / 20) Hz (0.25 ADC counts per Hz), dBm = rf0's received level. A simple
+        // carrier-to-noise model (not the real chip's): CNR 0 dB at CnrFloorDbm, e.g. analog CnrFloorDbm -121.
+        public double CnrFloorDbm { get; set; }
+        // seed of the noise generator (weak-signal model and StreamGate noise); set it to repeat a run with other noise
+        public int NoiseSeed { get { return noiseSeed; } set { noiseSeed = value; rng = new Random(value); } }
+        private int noiseSeed = 7;
+        public double NoiseHz { get; set; } = 3000;
+        private double RfDbm()
+        {
+            IPeripheral p;
+            if(!machine.TryGetByName("sysbus.rf0", out p)) { return 0; }
+            var rf = p as D890RfTransceiver;
+            return rf == null ? 0 : rf.Dbm;
+        }
+        private double Gauss()
+        {
+            double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble();
+            return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2);
+        }
         public bool Loop { get { return StreamLoop; } set { StreamLoop = value; } }      // alias: analog Loop true
         public long ServiceHz { get; set; } = 48000;
         // Free-running mode: the timer whose update interrupt reads the buffer (stock: TIM6 IRQ49, 4.8 kHz). Samples are
@@ -119,7 +139,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 fwRate, scanLen, ch1Slot, dmaCh, bufAddr, bufLen, fed, irqs);
         }
 
-        private readonly Random rng = new Random(7);
+        private Random rng = new Random(7);
         private bool RfCarrier()
         {
             IPeripheral p;
@@ -147,6 +167,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             double f = x - i;
             double s = stream[i] * (1 - f) + stream[(i + 1) % n] * f;
             double v = counts ? 2048 + (s - 2048) * StreamGain : 2048 + s * StreamGain / 16;
+            if(CnrFloorDbm != 0) { v += 0.25 * NoiseHz * Math.Pow(10.0, -(RfDbm() - CnrFloorDbm) / 20.0) * Gauss(); }
             return (ushort)Math.Max(0, Math.Min(4095, Math.Round(v)));
         }
 
