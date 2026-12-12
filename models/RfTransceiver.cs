@@ -113,6 +113,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // Noise / glitch (reg 0x01) still follow the signal, so the firmware's close hysteresis (threshold - 12) shows.
         public bool SquelchFlag { get; set; }
         bool CarrierFlag => Carrier && (!SquelchFlag || RawRssi >= (regs[0x49] & 0x3FF));
+        // Opt-in RSSI noise (rf0 RssiJitterDb 1.0; default 0 = off, readings exactly as before): Gaussian jitter in dB on
+        // every reg 0x02 read, seeded (rf0 RssiSeed N), to measure the cfw carrier gate's false openings on a channel with
+        // noise only (cfw/tools/gate_noise.py). The real chip's RSSI spread is not known yet.
+        public double RssiJitterDb { get; set; }
+        private Random rssiRng = new Random(11);
+        private int rssiSeed = 11;
+        public int RssiSeed { get { return rssiSeed; } set { rssiSeed = value; rssiRng = new Random(value); } }
+        private int RssiRead()
+        {
+            if(RssiJitterDb <= 0) { return RawRssi; }
+            double u1 = 1.0 - rssiRng.NextDouble(), u2 = rssiRng.NextDouble();
+            double g = Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2);
+            return Math.Max(0, Math.Min(0x3FF, (int)Math.Round(2 * (Dbm + RssiJitterDb * g + 160))));
+        }
         public int RawRssi => Math.Max(0, Math.Min(0x3FF, (int)Math.Round(2 * (Dbm + 160))));
         public string Status()
         {
@@ -125,7 +139,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             switch(r)
             {
-            case 0x02: return (ushort)((regs[0x02] & 0xFC00) | RawRssi);
+            case 0x02: return (ushort)((regs[0x02] & 0xFC00) | RssiRead());
             case 0x01: return Carrier ? (ushort)0x1000 : (ushort)0x7F0F;
             case 0x0E: return CarrierFlag ? (ushort)(regs[0x0E] | 0x4000) : (ushort)(regs[0x0E] & ~0x4000);
             default: return regs[r];
