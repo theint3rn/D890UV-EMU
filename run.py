@@ -21,17 +21,65 @@ ORIG = os.path.join(os.path.dirname(ROOT), "D890UV V1.05 DMR official release 26
 UARTS = ["usart1", "usart2", "usart3", "uart4", "uart5", "lpuart1"]
 
 
-def run_wall(cmd, cwd, limit):
+def _tree_cpu(pid):
+    """CPU seconds (user + system) of pid and its children, from /proc (0.0 if gone)."""
+    kids, tot = {}, 0.0
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                s = open("/proc/%s/stat" % d).read()
+            except OSError:
+                continue
+            f = s[s.rfind(")") + 2:].split()
+            kids.setdefault(int(f[1]), []).append((int(d), int(f[11]) + int(f[12])))
+    todo, seen = [pid], set()
+    try:
+        s = open("/proc/%d/stat" % pid).read()
+        f = s[s.rfind(")") + 2:].split()
+        tot += int(f[11]) + int(f[12])
+    except OSError:
+        return 0.0
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        for c, t in kids.get(p, ()):
+            tot += t
+            todo.append(c)
+    return tot / os.sysconf("SC_CLK_TCK")
+
+
+def _out_sig(f, out):
+    """progress signature: console size + (name, size, mtime) of the files in the run's out dir"""
+    sig = [os.fstat(f.fileno()).st_size]
+    if out and os.path.isdir(out):
+        for n in sorted(os.listdir(out)):
+            try:
+                st = os.stat(os.path.join(out, n))
+                sig.append((n, st.st_size, st.st_mtime))
+            except OSError:
+                pass
+    return sig
+
+
+def run_wall(cmd, cwd, limit, out=None, stall=60):
     """Run Renode with a wall-clock watchdog. subprocess timeouts use CLOCK_MONOTONIC, which stops while the host
     sleeps, so a run caught by a suspend never timed out (13 h runs). time.time() counts the sleep too.
-    Returns (console, timed_out). On expiry Renode is sent SIGTERM, then SIGKILL after 10 s."""
+    Stall watchdog: if for `stall` host seconds neither the console nor any file in `out` changed (then_out.txt,
+    screenshots, logs) and Renode used under 10 % of one core (a hung monitor sits idle; an emulating Renode burns a
+    core), the run is stopped as stalled. A gap of > 10 s between two checks = the host slept: the stall clock restarts.
+    Returns (console, timed_out, stalled). On expiry Renode is sent SIGTERM, then SIGKILL after 10 s."""
     import tempfile
     with tempfile.TemporaryFile("w+") as f:
         p = subprocess.Popen(cmd, cwd=cwd, stdout=f, stderr=subprocess.STDOUT, text=True)
-        end, timed_out = time.time() + limit, False
+        end, timed_out, stalled = time.time() + limit, False, False
+        last = time.time()
+        sig, sig_t, cpu0 = _out_sig(f, out), last, _tree_cpu(p.pid)
         while p.poll() is None:
-            if time.time() > end:
-                timed_out = True
+            now = time.time()
+            if now > end or stalled:
+                timed_out = not stalled
                 p.terminate()
                 try:
                     p.wait(10)
@@ -39,9 +87,22 @@ def run_wall(cmd, cwd, limit):
                     p.kill()
                     p.wait()
                 break
+            if now - last > 10:                      # host suspend: restart the stall window
+                sig, sig_t, cpu0 = _out_sig(f, out), now, _tree_cpu(p.pid)
+            last = now
+            if stall and now - sig_t >= stall:
+                s, c = _out_sig(f, out), _tree_cpu(p.pid)
+                if s == sig and c - cpu0 < 0.1 * (now - sig_t):
+                    stalled = True
+                    continue
+                sig, sig_t, cpu0 = s, now, c
+            elif stall:
+                s = _out_sig(f, out)
+                if s != sig:
+                    sig, sig_t, cpu0 = s, now, _tree_cpu(p.pid)
             time.sleep(1)
         f.seek(0)
-        return f.read(), timed_out
+        return f.read(), timed_out, stalled
 
 
 def main():
@@ -56,6 +117,8 @@ def main():
     ap.add_argument("--trace-gpio", action="store_true", help="record GPIO output changes to gpio.csv")
     ap.add_argument("--name", help="output subfolder name")
     ap.add_argument("--timeout", type=int, default=900, help="host seconds before giving up")
+    ap.add_argument("--stall", type=int, default=60,
+                    help="host seconds without any output while Renode is idle = stalled emulator (0 = off)")
     ap.add_argument("--extra", action="append", default=[], help="extra Renode monitor line(s)")
     ap.add_argument("--no-rfcal", action="store_true", help="cfw run without the synthetic RF calibration block")
     ap.add_argument("--bootstub", help="binary at 0x08000000 instead of images/bootstub.bin (cfw pre-flash test: "
@@ -268,9 +331,11 @@ def main():
         return subprocess.call(cmd)
     cmd += ["-P", "-1"]
     t0 = time.time()
-    console, late = run_wall(cmd, HERE, a.timeout)
+    console, late, stalled = run_wall(cmd, HERE, a.timeout, out, a.stall)
     if late:
         console += "\nHOST TIMEOUT after %ds (wall clock)" % a.timeout
+    if stalled:
+        console += "\nEMU STALL: no output and Renode idle for %ds (wall clock), stopped" % a.stall
     open(os.path.join(out, "console.txt"), "w").write(console)
     dt = time.time() - t0
     state = open(os.path.join(out, "state.txt")).read() if os.path.exists(os.path.join(out, "state.txt")) else ""
@@ -291,7 +356,7 @@ def main():
         f = os.path.join(out, "%s.txt" % u)
         if os.path.exists(f) and os.path.getsize(f):
             print("-- %s (%d bytes): %r" % (u, os.path.getsize(f), open(f, "rb").read(200)))
-    if "HOST TIMEOUT" in console or "error" in console.lower() and not state:
+    if "HOST TIMEOUT" in console or "EMU STALL" in console or "error" in console.lower() and not state:
         return 3
     return 2 if re.search(r"halted|HardFault|LOCKUP|lift_trap=0x(?!0{8})", state) else 0
 
